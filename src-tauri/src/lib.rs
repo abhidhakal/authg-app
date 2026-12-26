@@ -15,6 +15,21 @@ use tauri::{
 use tauri_plugin_updater::UpdaterExt;
 use totp::{generate_totp, OtpCodeResult};
 
+// The popup is a non-activating NSPanel: it can take keyboard input without making AuthG the active
+// app. Activating the app is what made macOS leave the current full-screen Space.
+#[cfg(target_os = "macos")]
+tauri_nspanel::tauri_panel! {
+    panel!(PopupPanel {
+        config: {
+            can_become_key_window: true,
+            can_become_main_window: false,
+            becomes_key_only_if_needed: false,
+            hides_on_deactivate: false,
+            is_floating_panel: true
+        }
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateInfo {
     pub should_update: bool,
@@ -209,66 +224,117 @@ fn hide_main_window(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Hide like a native menu bar popover: tell the page, and hand focus back to the previous app.
+/// Hide like a native menu bar popover. The panel never activates AuthG, so focus returns to the previous app.
 fn hide_popup(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
+        #[cfg(target_os = "macos")]
+        {
+            use tauri_nspanel::ManagerExt;
+            match app.get_webview_panel("main") {
+                Ok(panel) => panel.hide(),
+                Err(_) => {
+                    let _ = window.hide();
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
         let _ = window.hide();
         let _ = window.emit("popup-hidden", ());
     }
-    #[cfg(target_os = "macos")]
-    let _ = app.hide();
 }
 
-#[allow(unexpected_cfgs)]
+/// Must run on the main thread (AppKit).
 fn open_or_focus_main_window(app: &tauri::AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        if let Some(state) = app.try_state::<MenuAppState>() {
-            *state.last_blur.lock().unwrap() = None;
-        }
-        if let Some(Ok(Some(rect))) = app.tray_by_id("main").map(|t| t.rect()) {
-            position_under_tray(&window, rect);
+    let Some(window) = app.get_webview_window("main") else { return };
+    if let Some(state) = app.try_state::<MenuAppState>() {
+        *state.last_blur.lock().unwrap() = None;
+    }
+    if let Some(Ok(Some(rect))) = app.tray_by_id("main").map(|t| t.rect()) {
+        position_under_tray(&window, rect);
+    } else {
+        #[cfg(not(target_os = "macos"))]
+        let _ = window.center();
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use tauri_nspanel::ManagerExt;
+        if let Ok(panel) = app.get_webview_panel("main") {
+            panel.order_front_regardless();
+            panel.make_key_window();
+            // Keyboard focus to the page only; WebviewWindow::set_focus would activate the app
+            let webview: &tauri::Webview = window.as_ref();
+            let _ = webview.set_focus();
         } else {
-            #[cfg(not(target_os = "macos"))]
-            let _ = window.center();
+            let _ = window.show();
+            let _ = window.set_focus();
         }
-        #[cfg(target_os = "macos")]
-        let _ = app.show();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
         if window.is_minimized().unwrap_or(false) {
             let _ = window.unminimize();
         }
-        if !window.is_visible().unwrap_or(false) {
-            let _ = window.show();
-        }
+        let _ = window.show();
         let _ = window.set_focus();
-
-        #[cfg(target_os = "macos")]
-        {
-            use objc::runtime::Object;
-            use objc::{class, msg_send, sel, sel_impl};
-            unsafe {
-                let ns_app_cls = class!(NSApplication);
-                let ns_app: *mut Object = msg_send![ns_app_cls, sharedApplication];
-                let _: () = msg_send![ns_app, activateIgnoringOtherApps: true];
-            }
-        }
     }
+    let _ = window.emit("popup-shown", ());
+}
+
+#[derive(Clone, Copy)]
+struct Area {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+/// Top-left of the popup: centred under the tray icon, or above it when there's no room below
+/// (Windows taskbar), and always inside the monitor's work area.
+fn popup_origin(icon: Area, win: (f64, f64), work: Area) -> (f64, f64) {
+    const GAP: f64 = 4.0;
+    let below = icon.y + icon.h + GAP;
+    let y = if below + win.1 <= work.y + work.h { below } else { icon.y - win.1 - GAP };
+    let x = icon.x + icon.w / 2.0 - win.0 / 2.0;
+    (
+        x.clamp(work.x, (work.x + work.w - win.0).max(work.x)),
+        y.clamp(work.y, (work.y + work.h - win.1).max(work.y)),
+    )
 }
 
 fn position_under_tray(window: &tauri::WebviewWindow, rect: tauri::Rect) {
-    let icon_pos = rect.position.to_physical::<f64>(1.0);
-    let icon_size = rect.size.to_physical::<f64>(1.0);
-    if icon_size.width <= 0.0 {
+    let pos = rect.position.to_physical::<f64>(1.0);
+    let size = rect.size.to_physical::<f64>(1.0);
+    if size.width <= 0.0 {
         return; // tray not laid out yet (e.g. right at launch)
     }
-    let Ok(win) = window.outer_size() else { return };
-    let mut x = icon_pos.x + icon_size.width / 2.0 - win.width as f64 / 2.0;
-    let y = icon_pos.y + icon_size.height + 4.0;
-    // Keep the window on the icon's monitor when the icon sits near a screen edge.
-    if let Ok(Some(m)) = window.monitor_from_point(icon_pos.x, icon_pos.y) {
-        let left = m.position().x as f64;
-        let right = left + m.size().width as f64 - win.width as f64;
-        x = x.clamp(left, right.max(left));
-    }
+    let icon = Area { x: pos.x, y: pos.y, w: size.width, h: size.height };
+    let (cx, cy) = (icon.x + icon.w / 2.0, icon.y + icon.h / 2.0);
+    let on_monitor = |m: &tauri::Monitor| {
+        let (p, s) = (m.position(), m.size());
+        cx >= p.x as f64 && cx < p.x as f64 + s.width as f64 && cy >= p.y as f64 && cy < p.y as f64 + s.height as f64
+    };
+    let monitor = window
+        .available_monitors()
+        .ok()
+        .and_then(|all| all.into_iter().find(on_monitor))
+        .or_else(|| window.primary_monitor().ok().flatten());
+    let (Some(m), Ok(outer), Ok(win_scale)) = (monitor, window.outer_size(), window.scale_factor()) else { return };
+
+    // Everything in the icon's monitor pixels: the popup may currently sit on a monitor with another scale
+    let scale = m.scale_factor();
+    let win = (outer.width as f64 / win_scale * scale, outer.height as f64 / win_scale * scale);
+    let wa = m.work_area();
+    let work = Area {
+        x: wa.position.x as f64,
+        y: wa.position.y as f64,
+        w: wa.size.width as f64,
+        h: wa.size.height as f64,
+    };
+    let (x, y) = popup_origin(icon, win, work);
+    #[cfg(target_os = "macos")]
+    let _ = window.set_position(tauri::LogicalPosition::new(x / scale, y / scale));
+    #[cfg(not(target_os = "macos"))]
     let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
 }
 
@@ -289,19 +355,20 @@ fn toggle_popup(app: &tauri::AppHandle) {
     }
 }
 
-/// Follow the user across Spaces and appear over full-screen apps, like native menu bar popovers.
+/// Turn the window into a panel that joins every Space, including other apps' full-screen ones.
 #[cfg(target_os = "macos")]
-#[allow(unexpected_cfgs)]
-fn set_popup_collection_behavior(window: &tauri::WebviewWindow) {
-    use objc::runtime::Object;
-    use objc::{msg_send, sel, sel_impl};
-    const CAN_JOIN_ALL_SPACES: usize = 1 << 0;
-    const FULL_SCREEN_AUXILIARY: usize = 1 << 8;
-    if let Ok(ns_window) = window.ns_window() {
-        unsafe {
-            let _: () = msg_send![ns_window as *mut Object, setCollectionBehavior: CAN_JOIN_ALL_SPACES | FULL_SCREEN_AUXILIARY];
-        }
-    }
+fn make_popup_panel(window: &tauri::WebviewWindow) -> Result<(), Box<dyn std::error::Error>> {
+    use tauri_nspanel::{CollectionBehavior, PanelLevel, StyleMask, WebviewWindowExt};
+    let panel = window.to_panel::<PopupPanel>()?;
+    panel
+        .add_style_mask(StyleMask::empty().nonactivating_panel().into())
+        .map_err(|e| e.to_string())?;
+    // Floating, not higher: the file picker has to appear above the popup
+    panel.set_level(PanelLevel::Floating.value());
+    panel.set_collection_behavior(
+        CollectionBehavior::new().can_join_all_spaces().full_screen_auxiliary().into(),
+    );
+    Ok(())
 }
 
 #[tauri::command]
@@ -325,6 +392,38 @@ fn wipe_vault(app: tauri::AppHandle) -> Result<(), String> {
         std::fs::remove_file(path).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// Writes a backup to Downloads and returns its file name. Never overwrites an earlier backup.
+#[tauri::command]
+async fn export_backup(app: tauri::AppHandle, json: String, date: String) -> Result<String, String> {
+    if !date.chars().all(|c| c.is_ascii_digit() || c == '-') {
+        return Err("Invalid backup date".to_string());
+    }
+    let dir = app.path().download_dir().map_err(|e| format!("Could not find Downloads: {}", e))?;
+    write_backup(&dir, &date, json.as_bytes())
+}
+
+fn write_backup(dir: &std::path::Path, date: &str, bytes: &[u8]) -> Result<String, String> {
+    use std::io::Write;
+    for n in 1..1000 {
+        let name = if n == 1 { format!("authg_backup_{date}.json") } else { format!("authg_backup_{date}_{n}.json") };
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        match options.open(dir.join(&name)) {
+            Ok(mut file) => {
+                file.write_all(bytes)
+                    .and_then(|_| file.sync_all())
+                    .map_err(|e| format!("Could not write backup: {}", e))?;
+                return Ok(name);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Could not create backup: {}", e)),
+        }
+    }
+    Err("Too many backups for today in Downloads".to_string())
 }
 
 #[tauri::command]
@@ -399,9 +498,34 @@ fn copy_concealed_totp(code: String, timeout_secs: u64) -> Result<(), String> {
 
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = &code;
-        let _ = timeout_secs;
-        return Err("Concealed pasteboard is only supported on macOS".to_string());
+        // Kept for the whole run: on Linux the clipboard's owner has to stay alive to serve pastes
+        static CLIPBOARD: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
+        #[cfg(target_os = "linux")]
+        use arboard::SetExtLinux;
+        #[cfg(windows)]
+        use arboard::SetExtWindows;
+
+        let mut guard = CLIPBOARD.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(arboard::Clipboard::new().map_err(|e| e.to_string())?);
+        }
+        let clipboard = guard.as_mut().unwrap();
+        #[cfg(windows)]
+        let set = clipboard.set().exclude_from_monitoring().exclude_from_cloud().exclude_from_history();
+        #[cfg(target_os = "linux")]
+        let set = clipboard.set().exclude_from_history();
+        set.text(code.clone()).map_err(|e| e.to_string())?;
+
+        if timeout_secs > 0 {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(timeout_secs));
+                if let Some(clipboard) = CLIPBOARD.lock().unwrap().as_mut() {
+                    if clipboard.get_text().is_ok_and(|t| t == code) {
+                        let _ = clipboard.clear();
+                    }
+                }
+            });
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -480,6 +604,10 @@ fn quit_app(app: tauri::AppHandle) {
 
 #[tauri::command]
 fn set_open_at_login(app: tauri::AppHandle, enable: bool) -> Result<(), String> {
+    // Dev builds share the login item's name with the installed app and would remove it
+    if cfg!(debug_assertions) {
+        return Ok(());
+    }
     let autolaunch = app.autolaunch();
     if enable {
         let _ = autolaunch.enable();
@@ -550,7 +678,19 @@ async fn install_app_update(app: tauri::AppHandle) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+
+    // A second copy would overwrite this one's vault, so it hands over and exits. macOS already
+    // reopens the running app itself (RunEvent::Reopen).
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || open_or_focus_main_window(&handle));
+    }));
+    #[cfg(target_os = "macos")]
+    let builder = builder.plugin(tauri_nspanel::init());
+
+    builder
         .manage(MenuAppState::default())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(
@@ -563,8 +703,9 @@ pub fn run() {
                 let app = window.app_handle();
                 if let Some(state) = app.try_state::<MenuAppState>() {
                     if !focused {
-                        *state.last_blur.lock().unwrap() = Some(Instant::now());
-                        if !state.prevent_close.load(Ordering::SeqCst) && !screenshot_mode() {
+                        let visible = window.is_visible().unwrap_or(false);
+                        if visible && !state.prevent_close.load(Ordering::SeqCst) && !screenshot_mode() {
+                            *state.last_blur.lock().unwrap() = Some(Instant::now());
                             hide_popup(app);
                         }
                     } else {
@@ -643,7 +784,9 @@ pub fn run() {
 
             #[cfg(target_os = "macos")]
             if let Some(window) = app.get_webview_window("main") {
-                set_popup_collection_behavior(&window);
+                if let Err(e) = make_popup_panel(&window) {
+                    eprintln!("Could not turn the popup into a panel: {e}");
+                }
             }
 
             // Launched at login: stay in the menu bar. Launched by hand: show where it lives.
@@ -672,6 +815,7 @@ pub fn run() {
             set_prevent_close_on_blur,
             wipe_vault,
             read_image_base64,
+            export_backup,
             set_open_at_login,
             is_open_at_login,
             quit_app,
@@ -690,4 +834,35 @@ pub fn run() {
             }
             let _ = (app, event);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn popup_stays_on_screen() {
+        let win = (410.0, 620.0);
+        // macOS: menu bar on top, opens centred below the icon
+        let work = Area { x: 0.0, y: 25.0, w: 1440.0, h: 875.0 };
+        assert_eq!(popup_origin(Area { x: 800.0, y: 0.0, w: 20.0, h: 25.0 }, win, work), (605.0, 29.0));
+        // Icon near the right edge: clamped
+        assert_eq!(popup_origin(Area { x: 1400.0, y: 0.0, w: 20.0, h: 25.0 }, win, work).0, 1030.0);
+        // Windows: taskbar at the bottom, opens above it
+        let work = Area { x: 0.0, y: 0.0, w: 1920.0, h: 1032.0 };
+        assert_eq!(popup_origin(Area { x: 1700.0, y: 1040.0, w: 24.0, h: 32.0 }, win, work), (1507.0, 412.0));
+        // Second monitor to the left
+        let work = Area { x: -1920.0, y: 0.0, w: 1920.0, h: 1032.0 };
+        assert_eq!(popup_origin(Area { x: -1910.0, y: 1040.0, w: 24.0, h: 32.0 }, win, work).0, -1920.0);
+    }
+
+    #[test]
+    fn backups_never_overwrite() {
+        let dir = std::env::temp_dir().join(format!("authg_backup_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(write_backup(&dir, "2026-01-01", b"one").unwrap(), "authg_backup_2026-01-01.json");
+        assert_eq!(write_backup(&dir, "2026-01-01", b"two").unwrap(), "authg_backup_2026-01-01_2.json");
+        assert_eq!(std::fs::read(dir.join("authg_backup_2026-01-01.json")).unwrap(), b"one");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

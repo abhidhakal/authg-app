@@ -33,7 +33,11 @@ import {
   OtpAccount,
   CodeInfo,
   computeTotp,
+  isValidSecret,
+  mergeAccounts,
   parseGoogleMigrationUri,
+  parseOtpauthUri,
+  toAccount,
 } from "./utils/totpClient";
 import { scanQrFromFile, scanQrFromVideo, scanQrFromDataUrl } from "./utils/qrScanner";
 
@@ -63,6 +67,69 @@ async function openExternalUrl(url: string) {
   }
 }
 
+/** Opens the system file picker. Resolves null when cancelled. */
+function pickFile(accept: string): Promise<File | null> {
+  // The picker takes focus from the popup, which would otherwise close it
+  tauriInvoke("set_prevent_close_on_blur", { prevent: true }).catch(() => {});
+  return new Promise((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = accept;
+    const done = () => {
+      tauriInvoke("set_prevent_close_on_blur", { prevent: false }).catch(() => {});
+      tauriInvoke("show_main_window").catch(() => {}); // give the popup its focus back
+      resolve(input.files?.[0] ?? null);
+    };
+    input.onchange = done;
+    input.oncancel = done;
+    input.click();
+  });
+}
+
+interface ConfirmRequest {
+  title: string;
+  body: string;
+  action: string;
+  onConfirm: () => void;
+}
+
+// window.confirm() does nothing in the macOS webview (it always answers "Cancel")
+function ConfirmDialog({ request, onClose }: { request: ConfirmRequest; onClose: () => void }) {
+  return (
+    <div className="wm-modal-overlay" style={{ zIndex: 110 }}>
+      <div className="wm-modal" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-body">
+        <div className="wm-modal-header">
+          <div className="wm-modal-title" id="confirm-title">
+            <AlertTriangle size={14} />
+            <span>{request.title}</span>
+          </div>
+        </div>
+        <div className="wm-modal-body">
+          <p id="confirm-body" style={{ fontSize: 12, color: "var(--muted-foreground)", lineHeight: 1.45, margin: 0 }}>
+            {request.body}
+          </p>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button id="confirm-cancel-btn" className="wm-btn-secondary" style={{ flex: 1 }} autoFocus onClick={onClose}>
+              Cancel
+            </button>
+            <button
+              id="confirm-accept-btn"
+              className="wm-danger-btn"
+              style={{ flex: 1 }}
+              onClick={() => {
+                onClose();
+                request.onConfirm();
+              }}
+            >
+              {request.action}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 interface AppSettings {
   openAtLogin: boolean;
   privacyMode: boolean;
@@ -83,6 +150,13 @@ export function App() {
   // Saving is only allowed once the vault has loaded; otherwise an unread vault would be overwritten with [].
   const [vaultReady, setVaultReady] = useState(false);
   const [vaultError, setVaultError] = useState<string | null>(null);
+  // Latest values for the long-lived paste/drop/camera listeners
+  const accountsRef = useRef(accounts);
+  accountsRef.current = accounts;
+  const vaultReadyRef = useRef(vaultReady);
+  vaultReadyRef.current = vaultReady;
+  // One save at a time, in order, so an older list can never land on top of a newer one
+  const saveQueueRef = useRef<Promise<unknown>>(Promise.resolve());
   // Copies are recorded here and applied when the popup hides, so the list doesn't reorder under the cursor.
   const pendingUseRef = useRef(new Map<string, number>());
 
@@ -104,7 +178,9 @@ export function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [focusedIndex, setFocusedIndex] = useState<number>(-1);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ message: string; error: boolean } | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
 
   // Views & Modals
   const [currentView, setCurrentView] = useState<"vault" | "settings" | "help">("vault");
@@ -235,36 +311,28 @@ export function App() {
   // Persist accounts to encrypted vault on change (zero web storage, instant AES-256 persistence)
   useEffect(() => {
     if (!vaultReady) return;
-    tauriInvoke("save_accounts_vault", { accounts }).catch((e) => showToast(`Could not save vault: ${e}`));
+    saveQueueRef.current = saveQueueRef.current
+      .then(() => tauriInvoke("save_accounts_vault", { accounts }))
+      .catch((e) => showError(`Could not save vault: ${e}`));
   }, [accounts, vaultReady]);
 
   // Global hotkey / paste listener (⌘V) to automatically import QR images
   useEffect(() => {
     async function handleGlobalPaste(e: ClipboardEvent) {
       if (!e.clipboardData) return;
-      const items = e.clipboardData.items;
-
-      for (let i = 0; i < items.length; i++) {
-        if (items[i].type.indexOf("image") !== -1) {
-          const file = items[i].getAsFile();
-          if (file) {
-            try {
-              const data = await scanQrFromFile(file);
-              if (data) {
-                handleScannedData(data);
-                showToast(`Imported QR from clipboard (${modKey}V)`);
-                return;
-              }
-            } catch {}
-          }
-        }
+      const image = Array.from(e.clipboardData.items)
+        .find((item) => item.type.startsWith("image/"))
+        ?.getAsFile();
+      if (image) {
+        e.preventDefault();
+        await importImage(image);
+        return;
       }
 
-      // Check text if migration URI
-      const text = e.clipboardData.getData("text");
-      if (text && text.startsWith("otpauth-migration://")) {
+      const text = e.clipboardData.getData("text").trim();
+      if (/^otpauth(-migration)?:\/\//i.test(text)) {
+        e.preventDefault(); // it's an import, not text for the search box
         handleScannedData(text);
-        showToast("Imported migration URI from clipboard");
       }
     }
 
@@ -305,15 +373,9 @@ export function App() {
                 const filePath = paths[0];
                 try {
                   const dataUrl = await tauriInvoke<string>("read_image_base64", { path: filePath });
-                  const data = await scanQrFromDataUrl(dataUrl);
-                  if (data) {
-                    handleScannedData(data);
-                    showToast("Imported QR from dropped file");
-                  } else {
-                    showToast("No QR code found in dropped image");
-                  }
-                } catch {
-                  showToast("Failed to read dropped file");
+                  handleScannedData(await scanQrFromDataUrl(dataUrl));
+                } catch (e) {
+                  showError(typeof e === "string" ? e : "Couldn't read that image");
                 }
               }
             }
@@ -346,11 +408,26 @@ export function App() {
     return () => unlisten?.();
   }, []);
 
+  // Every time the popup opens, typing goes straight to search
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    if ((window as any).__TAURI_INTERNALS__) {
+      import("@tauri-apps/api/event").then(({ listen }) =>
+        listen("popup-shown", () => {
+          if (!document.querySelector(".wm-modal")) document.getElementById("search-accounts-input")?.focus();
+        }).then((fn) => (unlisten = fn))
+      );
+    }
+    return () => unlisten?.();
+  }, []);
+
   // Global key navigation (Escape to go back/close, ⌘K to search)
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") {
-        if (isImportModalOpen) {
+        if (confirmRequest) {
+          setConfirmRequest(null);
+        } else if (isImportModalOpen) {
           stopCamera();
           setIsImportModalOpen(false);
         } else if (selectedAccount) {
@@ -378,7 +455,7 @@ export function App() {
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isImportModalOpen, selectedAccount, currentView, searchQuery]);
+  }, [confirmRequest, isImportModalOpen, selectedAccount, currentView, searchQuery]);
 
 
   // Periodic TOTP calculation
@@ -437,14 +514,14 @@ export function App() {
         try {
           const permStatus = await tauriInvoke<string>("check_camera_permission");
           if (permStatus === "denied") {
-            showToast("Camera permission denied. Enable Camera in macOS System Settings > Privacy & Security.");
+            showError("Camera permission denied. Enable Camera in macOS System Settings > Privacy & Security.");
             setIsCameraActive(false);
             return;
           }
         } catch {}
 
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-          showToast("Camera API not supported in this environment");
+          showError("Camera API not supported in this environment");
           setIsCameraActive(false);
           return;
         }
@@ -472,6 +549,8 @@ export function App() {
           videoRef.current.setAttribute("playsinline", "true");
           await videoRef.current.play().catch(() => {});
         }
+        // The first-use permission prompt takes focus; take it back so Esc and click-away work
+        tauriInvoke("show_main_window").catch(() => {});
 
         const checkFrame = () => {
           if (!isActive) return;
@@ -490,11 +569,11 @@ export function App() {
       } catch (err: any) {
         console.error("Camera access error:", err);
         if (err?.name === "NotAllowedError" || err?.name === "PermissionDeniedError") {
-          showToast("Camera access denied. Enable Camera in macOS System Settings > Privacy & Security > Camera.");
+          showError("Camera access denied. Enable Camera in macOS System Settings > Privacy & Security > Camera.");
         } else if (err?.name === "NotFoundError" || err?.name === "DevicesNotFoundError") {
-          showToast("No camera detected on this machine.");
+          showError("No camera detected on this machine.");
         } else {
-          showToast(`Camera error: ${err?.message || err?.name || "Unavailable"}`);
+          showError(`Camera error: ${err?.message || err?.name || "Unavailable"}`);
         }
         setIsCameraActive(false);
       }
@@ -522,9 +601,14 @@ export function App() {
     setIsCameraActive(false); // effect cleanup releases the stream
   }
 
-  function showToast(msg: string) {
-    setToastMessage(msg);
-    setTimeout(() => setToastMessage(null), 2500);
+  function showToast(message: string, error = false) {
+    clearTimeout(toastTimerRef.current); // otherwise the previous toast's timer hides this one early
+    setToast({ message, error });
+    toastTimerRef.current = setTimeout(() => setToast(null), error ? 4000 : 2500);
+  }
+
+  function showError(message: string) {
+    showToast(message, true);
   }
 
   async function copyCode(code: string, id: string) {
@@ -553,111 +637,78 @@ export function App() {
       setCopiedId(id);
       pendingUseRef.current.set(id, Date.now());
       showToast(clearTime > 0 ? `Copied ${raw} (clears in ${clearTime}s)` : `Copied ${raw}`);
-      setTimeout(() => setCopiedId(null), 1500);
+      setTimeout(() => setCopiedId((current) => (current === id ? null : current)), 1500);
     } catch {
-      showToast("Failed to copy code");
+      showError("Failed to copy code");
     }
   }
 
-  function handleScannedData(data: string) {
-    try {
-      if (data.startsWith("otpauth-migration://")) {
-        const imported = parseGoogleMigrationUri(data);
-        if (imported.length > 0) {
-          setAccounts((prev) => {
-            const existing = new Set(prev.map((a) => `${a.issuer}:${a.name}`.toLowerCase()));
-            const fresh = imported.filter((a) => !existing.has(`${a.issuer}:${a.name}`.toLowerCase()));
-            return [...fresh, ...prev];
-          });
-          showToast(`Imported ${imported.length} accounts`);
-          setIsImportModalOpen(false);
-          return;
-        }
-      } else if (data.startsWith("otpauth://")) {
-        const url = new URL(data);
-        const secret = url.searchParams.get("secret") || "";
-        const issuer = url.searchParams.get("issuer") || url.pathname.split(":")[0].replace("//totp/", "");
-        const name = url.pathname.includes(":") ? url.pathname.split(":")[1] : url.pathname.replace("//totp/", "");
+  /** The only way accounts get in. Refuses while the vault can't be saved, and reports what happened. */
+  function addAccounts(incoming: OtpAccount[], invalid = 0): boolean {
+    if (!vaultReadyRef.current) {
+      showError("Your vault isn't open, so nothing was added. Restart AuthG and try again.");
+      return false;
+    }
+    const { accounts: merged, added, skipped } = mergeAccounts(accountsRef.current, incoming);
+    accountsRef.current = merged;
+    if (added > 0) setAccounts(merged);
 
-        if (secret) {
-          const newAcc: OtpAccount = {
-            id: `${issuer}-${name}-${Date.now()}`.toLowerCase().replace(/\s+/g, "-"),
-            name: decodeURIComponent(name),
-            issuer: decodeURIComponent(issuer),
-            secret,
-            algorithm: "SHA1",
-            digits: 6,
-            period: 30,
-            otpType: "TOTP",
-          };
-          setAccounts((prev) => [newAcc, ...prev]);
-          showToast(`Added ${newAcc.issuer}`);
-          setIsImportModalOpen(false);
-          return;
-        }
-      }
-      showToast("Invalid QR code format");
+    const parts = [added === 1 && incoming.length === 1 ? `Added ${incoming[0].issuer}` : `Added ${added}`];
+    if (skipped > 0) parts.push(`skipped ${skipped} already here`);
+    if (invalid > 0) parts.push(`${invalid} invalid`);
+    showToast(parts.join(", "), added === 0 && invalid > 0);
+    return true;
+  }
+
+  /** Handles a decoded QR code or pasted link. Every import path ends here, so there is one message per import. */
+  function handleScannedData(data: string | null) {
+    if (!data) {
+      showError("No QR code found in that image");
+      return;
+    }
+    try {
+      const imported = /^otpauth-migration:/i.test(data) ? parseGoogleMigrationUri(data) : [parseOtpauthUri(data)];
+      if (imported.length === 0) throw new Error("No accounts found in that QR code");
+      if (addAccounts(imported)) setIsImportModalOpen(false);
     } catch (e: any) {
-      showToast(e.message || "Failed to parse QR");
+      showError(e?.message || "Failed to parse QR");
     }
   }
 
-  async function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
+  async function importImage(file: File) {
     try {
-      const data = await scanQrFromFile(file);
-      if (data) {
-        handleScannedData(data);
-      } else {
-        showToast("No QR code found in image");
-      }
+      handleScannedData(await scanQrFromFile(file));
     } catch {
-      showToast("Failed to read image file");
+      showError("Couldn't read that image");
     }
   }
 
-  async function handleDrop(e: React.DragEvent<HTMLLabelElement>) {
+  async function handleDrop(e: React.DragEvent<HTMLElement>) {
     e.preventDefault();
     e.stopPropagation();
     setIsDraggingFile(false);
-
     const file = e.dataTransfer.files?.[0];
-    if (!file) return;
-
-    try {
-      const data = await scanQrFromFile(file);
-      if (data) {
-        handleScannedData(data);
-        showToast("Imported QR from dropped image");
-      } else {
-        showToast("No QR code found in dropped image");
-      }
-    } catch {
-      showToast("Failed to process dropped image file");
-    }
+    if (file) await importImage(file);
   }
 
   function handleAddManual() {
     if (!manualSecret.trim() || !manualIssuer.trim()) {
-      showToast("Issuer and secret key are required");
+      showError("Issuer and secret key are required");
+      return;
+    }
+    if (!isValidSecret(manualSecret)) {
+      showError("Invalid secret key. It should only have letters A-Z and digits 2-7.");
       return;
     }
 
-    const newAcc: OtpAccount = {
-      id: `${manualIssuer}-${manualName}-${Date.now()}`.toLowerCase().replace(/\s+/g, "-"),
-      issuer: manualIssuer.trim(),
-      name: manualName.trim() || "Account",
-      secret: manualSecret.trim().toUpperCase(),
+    const account = toAccount({
+      issuer: manualIssuer,
+      name: manualName,
+      secret: manualSecret,
       algorithm: manualAlgo,
       digits: manualDigits,
-      period: 30,
-      otpType: "TOTP",
-    };
-
-    setAccounts((prev) => [newAcc, ...prev]);
-    showToast(`Added ${newAcc.issuer}`);
+    });
+    if (!addAccounts([account])) return;
     setManualIssuer("");
     setManualName("");
     setManualSecret("");
@@ -673,74 +724,84 @@ export function App() {
 
   function handleExportBackup() {
     if (accounts.length === 0) {
-      showToast("No accounts to export");
+      showError("No accounts to export");
       return;
     }
-
-    const confirmed = confirm(
-      "SECURITY WARNING:\n\nThis will export your 2FA secret seeds into an UNENCRYPTED plaintext JSON file in your Downloads folder.\n\nAnyone with access to that file will have full access to your 2FA codes.\n\nDo you wish to proceed?"
-    );
-
-    if (!confirmed) return;
-
-    const dataStr = JSON.stringify({
-      version: "2.0",
-      app: "AuthG",
-      securityNotice: "CONFIDENTIAL: Contains unencrypted two-factor authentication secret keys.",
-      exportedAt: new Date().toISOString(),
-      accounts,
-    }, null, 2);
-
-    const blob = new Blob([dataStr], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `authg_backup_${new Date().toISOString().split("T")[0]}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    showToast("Unencrypted backup exported");
-  }
-
-  function handleImportBackupFile(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      try {
-        const parsed = JSON.parse(event.target?.result as string);
-        const importedAccs: OtpAccount[] = Array.isArray(parsed) ? parsed : parsed.accounts;
-        if (Array.isArray(importedAccs) && importedAccs.length > 0) {
-          setAccounts((prev) => {
-            const existing = new Set(prev.map((a) => `${a.issuer}:${a.name}`.toLowerCase()));
-            const fresh = importedAccs.filter((a) => !existing.has(`${a.issuer}:${a.name}`.toLowerCase()));
-            return [...fresh, ...prev];
-          });
-          showToast(`Restored ${importedAccs.length} accounts`);
-          setCurrentView("vault");
-        } else {
-          showToast("No accounts found in backup file");
+    setConfirmRequest({
+      title: "Export unencrypted backup?",
+      body: "This saves your 2FA secret keys to a plain JSON file in Downloads. Anyone who can open that file can generate your codes.",
+      action: "Export",
+      onConfirm: async () => {
+        const now = new Date().toISOString();
+        const json = JSON.stringify({
+          version: "2.0",
+          app: "AuthG",
+          securityNotice: "CONFIDENTIAL: Contains unencrypted two-factor authentication secret keys.",
+          exportedAt: now,
+          accounts: accountsRef.current,
+        }, null, 2);
+        try {
+          const name = await tauriInvoke<string>("export_backup", { json, date: now.split("T")[0] });
+          showToast(`Saved to Downloads: ${name}`);
+        } catch (e) {
+          showError(`Export failed: ${e}`);
         }
-      } catch {
-        showToast("Invalid backup JSON file");
-      }
-    };
-    reader.readAsText(file);
+      },
+    });
   }
 
-  async function handleWipeVault() {
-    if (confirm("DANGER: Wipe all accounts and delete local vault? This cannot be undone.")) {
-      setAccounts([]);
-      setCodes({});
-      setVaultError(null);
-      setVaultReady(true);
-      localStorage.removeItem("authg_accounts");
-      localStorage.removeItem("authdesk_accounts");
-      localStorage.removeItem("authg_pin");
-      await tauriInvoke("wipe_vault").catch(() => {});
-      showToast("Vault wiped clean");
-      setCurrentView("vault");
+  async function handleRestoreBackup() {
+    const file = await pickFile(".json,.authg,.authdesk");
+    if (!file) return;
+    let entries: unknown;
+    try {
+      const parsed = JSON.parse(await file.text());
+      entries = Array.isArray(parsed) ? parsed : parsed?.accounts;
+    } catch {
+      showError("Invalid backup JSON file");
+      return;
     }
+    if (!Array.isArray(entries) || entries.length === 0) {
+      showError("No accounts found in backup file");
+      return;
+    }
+    const valid: OtpAccount[] = [];
+    for (const entry of entries) {
+      try {
+        valid.push(toAccount(entry));
+      } catch {
+        // counted as invalid below
+      }
+    }
+    if (addAccounts(valid, entries.length - valid.length) && valid.length > 0) setCurrentView("vault");
+  }
+
+  function handleWipeVault() {
+    setConfirmRequest({
+      title: "Wipe all accounts?",
+      body: "This deletes every account from this device and can't be undone. Make sure you have a backup or another way to sign in.",
+      action: "Wipe everything",
+      onConfirm: async () => {
+        try {
+          await saveQueueRef.current; // let a running save finish first, or it would bring the vault back
+          await tauriInvoke("wipe_vault");
+        } catch (e) {
+          showError(`Could not wipe the vault: ${e}`);
+          return;
+        }
+        pendingUseRef.current.clear();
+        accountsRef.current = [];
+        setAccounts([]);
+        setCodes({});
+        setVaultError(null);
+        setVaultReady(true);
+        localStorage.removeItem("authg_accounts");
+        localStorage.removeItem("authdesk_accounts");
+        localStorage.removeItem("authg_pin");
+        showToast("Vault wiped clean");
+        setCurrentView("vault");
+      },
+    });
   }
 
   async function handleCheckUpdate() {
@@ -769,7 +830,7 @@ export function App() {
     } catch (err: any) {
       const errMsg = typeof err === "string" ? err : err?.message || "Failed to check for updates";
       setUpdateStatus({ state: "error", error: errMsg });
-      showToast("Update check failed");
+      showError("Update check failed");
     }
   }
 
@@ -781,7 +842,7 @@ export function App() {
     } catch (err: any) {
       const errMsg = typeof err === "string" ? err : err?.message || "Installation failed";
       setUpdateStatus({ state: "error", error: errMsg });
-      showToast(errMsg);
+      showError(errMsg);
     }
   }
 
@@ -801,7 +862,7 @@ export function App() {
   // Arrow key navigation (↑ / ↓) across accounts and Enter on focused card to copy
   useEffect(() => {
     function handleListNavKeys(e: KeyboardEvent) {
-      if (currentView !== "vault" || isImportModalOpen || selectedAccount || filtered.length === 0) {
+      if (currentView !== "vault" || confirmRequest || isImportModalOpen || selectedAccount || filtered.length === 0) {
         return;
       }
 
@@ -834,7 +895,7 @@ export function App() {
 
     window.addEventListener("keydown", handleListNavKeys);
     return () => window.removeEventListener("keydown", handleListNavKeys);
-  }, [currentView, isImportModalOpen, selectedAccount, filtered, focusedIndex, codes]);
+  }, [currentView, confirmRequest, isImportModalOpen, selectedAccount, filtered, focusedIndex, codes]);
 
   const tickerClass =
     secondsRemaining <= 5
@@ -978,24 +1039,14 @@ export function App() {
                     <button id="export-backup-btn" className="wm-btn-secondary" style={{ flex: 1 }} onClick={handleExportBackup}>
                       <FileDown size={13} /> Export JSON
                     </button>
-                    <label
-                      htmlFor="restore-file-input"
+                    <button
+                      id="restore-file-btn"
                       className="wm-btn-secondary"
-                      style={{ flex: 1, cursor: "pointer" }}
-                      onClick={() => tauriInvoke("set_prevent_close_on_blur", { prevent: true }).catch(() => {})}
+                      style={{ flex: 1 }}
+                      onClick={handleRestoreBackup}
                     >
                       <FileUp size={13} /> Restore File
-                      <input
-                        id="restore-file-input"
-                        type="file"
-                        accept=".json,.authg,.authdesk"
-                        style={{ display: "none" }}
-                        onChange={(e) => {
-                          tauriInvoke("set_prevent_close_on_blur", { prevent: false }).catch(() => {});
-                          handleImportBackupFile(e);
-                        }}
-                      />
-                    </label>
+                    </button>
                   </div>
                 </div>
 
@@ -1005,7 +1056,7 @@ export function App() {
                     <span>Danger Zone</span>
                   </div>
                   <p className="wm-danger-desc">
-                    Wiping the vault permanently deletes all accounts and local encryption keys from this device.
+                    Wiping the vault permanently deletes all accounts from this device.
                   </p>
                   <button
                     id="wipe-vault-btn"
@@ -1435,6 +1486,8 @@ export function App() {
 
                 const isCopied = copiedId === acc.id;
                 const isFocused = focusedIndex === index;
+                // The bar on top counts 30s periods; other accounts show their own time left
+                const ownPeriod = acc.period !== 30 && !!info?.secondsRemaining;
 
                 return (
                   <div
@@ -1471,12 +1524,17 @@ export function App() {
                         ) : (
                           <span className="wm-code-stack">
                             <span
-                              className={`wm-code ${secondsRemaining <= 5 ? "urgent" : ""} ${settings.privacyMode ? "private" : ""}`}
+                              className={`wm-code ${info && info.secondsRemaining <= 5 ? "urgent" : ""} ${settings.privacyMode ? "private" : ""}`}
                             >
                               {formatted}
                             </span>
-                            {info?.nextCode && !settings.privacyMode && (
-                              <span className="wm-code-next">next {formatCode(info.nextCode)}</span>
+                            {info?.nextCode && !settings.privacyMode ? (
+                              <span className="wm-code-next">
+                                next {formatCode(info.nextCode)}
+                                {ownPeriod && ` · ${info.secondsRemaining}s`}
+                              </span>
+                            ) : (
+                              ownPeriod && <span className="wm-code-next">{info.secondsRemaining}s left</span>
                             )}
                           </span>
                         )
@@ -1570,11 +1628,14 @@ export function App() {
                     </div>
                   ) : (
                     <>
-                      <label
-                        htmlFor="qr-file-input"
+                      <button
+                        type="button"
                         className={`wm-dropzone ${isDraggingFile ? "dragging" : ""}`}
-                        id="qr-dropzone-label"
-                        onClick={() => tauriInvoke("set_prevent_close_on_blur", { prevent: true }).catch(() => {})}
+                        id="qr-dropzone-btn"
+                        onClick={async () => {
+                          const file = await pickFile("image/*");
+                          if (file) await importImage(file);
+                        }}
                         onDragOver={(e) => {
                           e.preventDefault();
                           e.stopPropagation();
@@ -1599,17 +1660,7 @@ export function App() {
                         <span style={{ fontSize: 10, color: "var(--muted)" }}>
                           Tip: You can also press {modKey}V anytime to paste
                         </span>
-                        <input
-                          id="qr-file-input"
-                          type="file"
-                          accept="image/*"
-                          style={{ display: "none" }}
-                          onChange={(e) => {
-                            tauriInvoke("set_prevent_close_on_blur", { prevent: false }).catch(() => {});
-                            handleFileUpload(e);
-                          }}
-                        />
-                      </label>
+                      </button>
 
                       <button
                         id="start-camera-scan-btn"
@@ -1774,9 +1825,13 @@ export function App() {
                   className="wm-btn-secondary"
                   style={{ color: "var(--primary)", borderColor: "rgba(244, 63, 94, 0.4)" }}
                   onClick={() => {
-                    if (confirm(`Are you sure you want to delete "${selectedAccount.issuer}: ${selectedAccount.name}"? You will lose access to 2FA codes for this service from AuthG.`)) {
-                      handleDeleteAccount(selectedAccount.id);
-                    }
+                    const { id, issuer, name } = selectedAccount;
+                    setConfirmRequest({
+                      title: "Delete this account?",
+                      body: `AuthG will stop generating codes for "${issuer}: ${name}". This can't be undone.`,
+                      action: "Delete",
+                      onConfirm: () => handleDeleteAccount(id),
+                    });
                   }}
                 >
                   <Trash2 size={13} /> Delete Account
@@ -1788,12 +1843,14 @@ export function App() {
       )}
 
       {/* Toast */}
-      {toastMessage && (
-        <div className="wm-toast" id="app-toast">
-          <Check size={12} />
-          <span>{toastMessage}</span>
+      {toast && (
+        <div className="wm-toast" id="app-toast" role={toast.error ? "alert" : "status"}>
+          {toast.error ? <AlertTriangle size={12} /> : <Check size={12} />}
+          <span>{toast.message}</span>
         </div>
       )}
+
+      {confirmRequest && <ConfirmDialog request={confirmRequest} onClose={() => setConfirmRequest(null)} />}
     </div>
   );
 }
