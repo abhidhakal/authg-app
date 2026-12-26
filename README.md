@@ -105,7 +105,7 @@ Vault JSON ──────► [ AES-256-GCM, fresh random nonce ] ──► v
 1. **Key storage**: On first launch AuthG creates a random 256-bit key and stores it in the system keystore. The vault file never contains it, so a copied `vault.enc` is useless on its own.
 2. **Encryption**: The vault is encrypted with `AES-256-GCM` with a fresh random nonce on every save. Tampering makes decryption fail.
 3. **Linux**: No keystore yet. The vault is encrypted, but the key can be recomputed from the file, so rely on disk encryption.
-4. **Clipboard**: Copied codes are marked concealed (clipboard managers skip them) and cleared after 30 seconds by default, if the clipboard still holds that code.
+4. **Clipboard**: Copied codes ask clipboard managers and Windows clipboard history to skip them, and are cleared after 30 seconds by default if the clipboard still holds that code. On Linux this depends on the clipboard manager honouring the request.
 
 ---
 
@@ -159,6 +159,11 @@ npm run tauri dev
 # Run Rust core tests (RFC 6238 vectors, Protobuf parser, AES vault roundtrip)
 cd src-tauri
 cargo test
+```
+
+```bash
+# Run import and code-generation tests (Node 22.18+)
+npm test
 ```
 
 ### Production Build

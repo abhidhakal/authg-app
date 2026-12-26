@@ -91,7 +91,7 @@ export async function computeTotp(
 
   const hashName = algorithm === 'SHA1' ? 'SHA-1' : algorithm === 'SHA256' ? 'SHA-256' : 'SHA-512';
 
-  const cryptoKey = await window.crypto.subtle.importKey(
+  const cryptoKey = await crypto.subtle.importKey(
     'raw',
     keyBytes as unknown as BufferSource,
     { name: 'HMAC', hash: { name: hashName } },
@@ -99,7 +99,7 @@ export async function computeTotp(
     ['sign']
   );
 
-  const signature = await window.crypto.subtle.sign('HMAC', cryptoKey, counterBytes);
+  const signature = await crypto.subtle.sign('HMAC', cryptoKey, counterBytes);
   const hash = new Uint8Array(signature);
 
   const offset = hash[hash.length - 1] & 0x0f;
@@ -270,4 +270,86 @@ function parseOtpParameter(bytes: Uint8Array): OtpAccount | null {
     period: 30,
     otpType,
   };
+}
+
+export function isValidSecret(secret: string): boolean {
+  try {
+    return base32ToBytes(secret).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function newId(issuer: string, name: string): string {
+  return `${issuer}-${name}-${crypto.randomUUID().slice(0, 8)}`.toLowerCase().replace(/\s+/g, '-');
+}
+
+/** Cleans untrusted account data (QR code, form or backup file). Throws a user-readable reason if it can't work. */
+export function toAccount(raw: any): OtpAccount {
+  const text = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
+  const secret = normalizeBase32(text(raw?.secret));
+  if (!isValidSecret(secret)) throw new Error('Invalid secret key');
+
+  const algorithm = (text(raw.algorithm) || 'SHA1').toUpperCase().replace(/^HMAC|[^A-Z0-9]/g, '');
+  if (algorithm !== 'SHA1' && algorithm !== 'SHA256' && algorithm !== 'SHA512') {
+    throw new Error(`Unsupported algorithm: ${raw.algorithm}`);
+  }
+  const digits = Number(raw.digits ?? 6);
+  if (![6, 7, 8].includes(digits)) throw new Error('Unsupported number of digits');
+  const period = Number(raw.period ?? 30);
+  if (!Number.isInteger(period) || period < 1 || period > 86400) throw new Error('Unsupported time period');
+
+  const issuer = text(raw.issuer) || 'Service';
+  const name = text(raw.name) || 'Account';
+  const account: OtpAccount = {
+    id: text(raw.id) || newId(issuer, name),
+    name,
+    issuer,
+    secret,
+    algorithm,
+    digits,
+    period,
+    otpType: text(raw.otpType ?? raw.otp_type).toUpperCase() === 'HOTP' ? 'HOTP' : 'TOTP',
+  };
+  if (Number.isSafeInteger(raw.lastUsed) && raw.lastUsed >= 0) account.lastUsed = raw.lastUsed;
+  return account;
+}
+
+/** Standard single-account link: otpauth://totp/Issuer:name?secret=...&issuer=...&digits=...&period=...&algorithm=... */
+export function parseOtpauthUri(uri: string): OtpAccount {
+  const match = /^otpauth:\/\/(totp|hotp)\/([^?#]*)(?:\?([^#]*))?/i.exec(uri.trim());
+  if (!match) throw new Error('Invalid QR code format');
+  let label = match[2];
+  try {
+    label = decodeURIComponent(label);
+  } catch {
+    // stray % in the label: keep it as written
+  }
+  const params = new URLSearchParams(match[3] ?? '');
+  const colon = label.indexOf(':');
+  return toAccount({
+    issuer: params.get('issuer') || (colon > 0 ? label.slice(0, colon) : ''),
+    name: label.slice(colon + 1),
+    secret: params.get('secret'),
+    algorithm: params.get('algorithm') || undefined,
+    digits: params.get('digits') || undefined,
+    period: params.get('period') || undefined,
+    otpType: match[1],
+  });
+}
+
+/** Adds accounts without ever dropping a secret: only an exact repeat (same issuer, name and secret) is skipped. */
+export function mergeAccounts(existing: OtpAccount[], incoming: OtpAccount[]) {
+  const key = (a: OtpAccount) => JSON.stringify([a.issuer.toLowerCase(), a.name.toLowerCase(), normalizeBase32(a.secret)]);
+  const seen = new Set(existing.map(key));
+  const ids = new Set(existing.map((a) => a.id));
+  const fresh: OtpAccount[] = [];
+  for (const account of incoming) {
+    if (seen.has(key(account))) continue;
+    seen.add(key(account));
+    const id = ids.has(account.id) ? newId(account.issuer, account.name) : account.id;
+    ids.add(id);
+    fresh.push({ ...account, id });
+  }
+  return { accounts: [...fresh, ...existing], added: fresh.length, skipped: incoming.length - fresh.length };
 }

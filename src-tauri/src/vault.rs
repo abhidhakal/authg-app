@@ -32,17 +32,24 @@ fn derive_legacy_key(pin: &str, salt: &[u8]) -> [u8; 32] {
     key
 }
 
+/// Writes a temp file next to the vault, then swaps it in, so a crash mid-save leaves the old vault intact.
 fn write_private(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed to create vault dir: {}", e))?;
     }
-    fs::write(path, bytes).map_err(|e| format!("Failed to write vault file: {}", e))?;
+    let tmp = path.with_extension("enc.tmp");
+    let _ = fs::remove_file(&tmp); // left over from a crash
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&tmp).map_err(|e| format!("Failed to write vault file: {}", e))?;
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("Failed to write vault file: {}", e))?;
+    drop(file);
+    fs::rename(&tmp, path).map_err(|e| format!("Failed to replace vault file: {}", e))
 }
 
 /// Returns true when the file on disk is an AUG3 vault, i.e. only readable with the Keychain key.
@@ -250,6 +257,19 @@ mod tests {
 
         // Serializes back as camelCase for the webview
         assert!(serde_json::to_string(&loaded).unwrap().contains("\"otpType\""));
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_save_replaces_atomically() {
+        let path = temp_dir().join("test_vault_authg_atomic.enc");
+        let tmp = path.with_extension("enc.tmp");
+        write_private(&path, b"old").unwrap();
+        fs::write(&tmp, b"half-writ").unwrap(); // a crashed save must not block or leak into the next one
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        write_private(&path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert!(!tmp.exists());
         let _ = fs::remove_file(path);
     }
 
