@@ -746,6 +746,12 @@ body {
   gap: 6px;
   box-shadow: var(--shadow);
   z-index: 200;
+  width: max-content;
+  max-width: calc(100% - 32px);
+}
+
+.wm-toast svg {
+  flex-shrink: 0;
 }
 
 /* Settings Rows */
